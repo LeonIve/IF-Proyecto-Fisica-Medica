@@ -148,6 +148,26 @@ El sistema electrónico es el :heart: corazón del dispositivo NIRS. Se encarga 
 
 ---
 
+## Diagrama del circuito
+
+![Esquemático del circuito — sensor óptico con Arduino Nano](esquematico.png)
+
+El diseño completo se muestra en el esquemático superior. Bloques funcionales:
+
+1. **Alimentación y carga:** USB-C → TP4056 (U2) → batería 18650; condensadores de filtrado C3 (100 µF) y C2 (10 µF).
+2. **Control:** Arduino Nano (U1) genera las señales de disparo de los LEDs y lee las entradas analógicas.
+3. **Emisión óptica:** Q2 (2N3904) conmuta los LEDs U5 (660 nm) y U3 (850 nm); R1 y R4 limitan la corriente. R2 (1 kΩ) entrega la corriente de base.
+4. **Recepción óptica:** cada fotodiodo (D1, D2) se acopla a un canal del LM358 (U10.1, U10.2) con red de realimentación R5/R9 (100 kΩ) y C5/C6 (2.2 nF); C1 (100 nF) filtra la alimentación del bloque.
+5. **Display:** OLED1 conectado por I2C (SDA/SCL).
+6. **Estado:** Q1 (2N3904) maneja los LEDs indicadores LED_R/A/B mediante R6/R7/R8 (220 Ω) y R3 (1 kΩ).
+
+> Nota de mecánica: en el prototipo los emisores y receptores se separan físicamente (notas de 1.5 cm y 3.5 cm en el esquema); esa distancia debe mantenerse entre cara emisora y fotodiodo.
+
+
+
+
+
+
 ### :gear: Funcionamiento del Circuito
 
 1. :bulb: Emisión: El microcontrolador envía una señal para encender los LEDs IR a frecuencia definida → la luz penetra en el tejido biológico.
