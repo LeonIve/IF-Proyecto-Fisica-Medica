@@ -150,7 +150,7 @@ El sistema electrónico es el :heart: corazón del dispositivo NIRS. Se encarga 
 
 ## Diagrama del circuito
 
-![Esquemático del circuito — sensor óptico con Arduino Nano](esquematico.png)
+![Esquemático del circuito — sensor óptico con Arduino Nano](Imagenes/esquemático.png)
 
 El diseño completo se muestra en el esquemático superior. Bloques funcionales:
 
@@ -161,7 +161,6 @@ El diseño completo se muestra en el esquemático superior. Bloques funcionales:
 5. **Display:** OLED1 conectado por I2C (SDA/SCL).
 6. **Estado:** Q1 (2N3904) maneja los LEDs indicadores LED_R/A/B mediante R6/R7/R8 (220 Ω) y R3 (1 kΩ).
 
-> Nota de mecánica: en el prototipo los emisores y receptores se separan físicamente (notas de 1.5 cm y 3.5 cm en el esquema); esa distancia debe mantenerse entre cara emisora y fotodiodo.
 
 
 
