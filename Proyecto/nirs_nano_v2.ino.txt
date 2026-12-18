@@ -1,0 +1,480 @@
+#define USAR_LCD_I2C  1
+#define CANALES_INIT  1
+#define MODO_UN_LED   1
+#define LED_ACTIVO    0
+
+#include <math.h>
+#if USAR_LCD_I2C
+  #include <Wire.h>
+#endif
+
+const uint8_t PIN_LED_660    = 2;
+const uint8_t PIN_LED_850    = 3;
+const uint8_t PIN_IND_ROJO   = 4;
+const uint8_t PIN_IND_AZUL   = 5;
+const uint8_t PIN_IND_BLANCO = 6;
+const uint8_t PIN_LED[2]     = {PIN_LED_660, PIN_LED_850};
+const uint8_t PIN_CH[2]      = {A0, A1};
+
+const float DIST_CM[2] = {1.5f, 3.5f};
+const float E_HBO2[2]  = {319.6f, 1058.0f};
+const float E_HB[2]    = {3226.56f, 691.32f};
+const float DPF[2]     = {5.0f, 5.0f};
+
+const unsigned int  T_ESTABILIZA_US = 1500;
+const uint8_t       MUESTRAS        = 16;
+const unsigned long PERIODO_MS      = 100;
+const unsigned long PERIODO_LCD_MS  = 350;
+const uint8_t       CICLOS_CALIB    = 30;
+const float         ALFA_FILTRO     = 0.15f;
+const float         ADC_SATURACION  = 690.0f;
+const float         SENAL_MINIMA    = 5.0f;
+const float         UMBRAL_UM       = 5.0f;
+
+uint8_t canalesActivos = CANALES_INIT;
+bool    modoHemo       = false;
+bool    saturado       = false;
+bool    baseOK         = false;
+
+float amb[2]     = {0.0f, 0.0f};
+float util[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+float I0[2][2]   = {{100.0f, 100.0f}, {100.0f, 100.0f}};
+float od[2][2]   = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+float dHbO2[2]   = {0.0f, 0.0f};
+float dHb[2]     = {0.0f, 0.0f};
+float corrHbO2   = 0.0f;
+float corrHb     = 0.0f;
+
+enum Estado { NORMAL, ESTASIS_VENOSA, HIPERVASCULAR, SIN_SENAL, SATURADO };
+Estado estadoActual = SIN_SENAL;
+
+unsigned long tInicio = 0;
+
+#if USAR_LCD_I2C
+const uint8_t LCD_RS = 0x01;
+const uint8_t LCD_EN = 0x04;
+const uint8_t LCD_BL = 0x08;
+uint8_t lcdAddr = 0x27;
+bool    lcdOK   = false;
+
+void lcdWriteExpander(uint8_t data) {
+  Wire.beginTransmission(lcdAddr);
+  Wire.write(data | LCD_BL);
+  Wire.endTransmission();
+}
+
+void lcdPulseEnable(uint8_t data) {
+  lcdWriteExpander(data | LCD_EN);
+  delayMicroseconds(1);
+  lcdWriteExpander(data & ~LCD_EN);
+  delayMicroseconds(50);
+}
+
+void lcdWrite4Bits(uint8_t nibble) {
+  lcdWriteExpander(nibble);
+  lcdPulseEnable(nibble);
+}
+
+void lcdSend(uint8_t value, uint8_t mode) {
+  lcdWrite4Bits((value & 0xF0) | mode);
+  lcdWrite4Bits(((value << 4) & 0xF0) | mode);
+}
+
+void lcdCommand(uint8_t cmd) {
+  lcdSend(cmd, 0);
+}
+
+void lcdWriteChar(uint8_t ch) {
+  lcdSend(ch, LCD_RS);
+}
+
+bool lcdInitAuto() {
+  const uint8_t candidatas[2] = {0x27, 0x3F};
+  lcdOK = false;
+
+  for (uint8_t i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidatas[i]);
+    if (Wire.endTransmission() == 0) {
+      lcdAddr = candidatas[i];
+      lcdOK = true;
+      break;
+    }
+  }
+  if (!lcdOK) return false;
+
+  delay(50);
+  lcdWriteExpander(0x00);
+  delay(5);
+  lcdWrite4Bits(0x30);
+  delay(5);
+  lcdWrite4Bits(0x30);
+  delay(5);
+  lcdWrite4Bits(0x30);
+  delayMicroseconds(200);
+  lcdWrite4Bits(0x20);
+  delayMicroseconds(200);
+
+  lcdCommand(0x28);
+  lcdCommand(0x0C);
+  lcdCommand(0x01);
+  delay(2);
+  lcdCommand(0x06);
+  return true;
+}
+
+void imprimirLineaLCD(uint8_t fila, const char *texto) {
+  if (!lcdOK) return;
+  lcdCommand(0x80 | (fila == 0 ? 0x00 : 0x40));
+  uint8_t len = strlen(texto);
+  for (uint8_t i = 0; i < 16; i++) {
+    lcdWriteChar((i < len) ? (uint8_t)texto[i] : (uint8_t)' ');
+  }
+}
+#endif
+
+float leerPromedio(uint8_t pin) {
+  long suma = 0;
+  for (uint8_t i = 0; i < MUESTRAS; i++) {
+    suma += analogRead(pin);
+  }
+  return (float)suma / (float)MUESTRAS;
+}
+
+void apagarLeds() {
+  digitalWrite(PIN_LED_660, LOW);
+  digitalWrite(PIN_LED_850, LOW);
+}
+
+const __FlashStringHelper* textoEstado(Estado e) {
+  switch (e) {
+    case ESTASIS_VENOSA: return F("ESTASIS_VENOSA");
+    case HIPERVASCULAR:  return F("HIPERVASCULAR");
+    case SIN_SENAL:      return F("SIN_SENAL");
+    case SATURADO:       return F("SATURADO");
+    default:             return F("NORMAL");
+  }
+}
+
+const char* textoEstadoCorto(Estado e) {
+  switch (e) {
+    case ESTASIS_VENOSA: return "ESTASIS?";
+    case HIPERVASCULAR:  return "HIPERVAS?";
+    case SIN_SENAL:      return "SIN SENAL";
+    case SATURADO:       return "SATURADO";
+    default:             return "NORMAL";
+  }
+}
+
+#if USAR_LCD_I2C
+void actualizarLCD() {
+  if (!lcdOK) return;
+  char l1[17];
+  char l2[17];
+  const char *est = textoEstadoCorto(estadoActual);
+
+#if MODO_UN_LED
+  int iVal = constrain((int)util[LED_ACTIVO][0], -999, 9999);
+  int aVal = constrain((int)amb[0], 0, 999);
+  char sOd[8];
+  dtostrf(constrain(od[LED_ACTIVO][0], -9.99f, 9.99f), 5, 2, sOd);
+  snprintf(l1, sizeof(l1), "I:%4d OD:%s", iVal, sOd);
+  snprintf(l2, sizeof(l2), "A:%3d %s", aVal, est);
+#else
+  if (!modoHemo) {
+    int rVal  = constrain((int)util[0][0], -999, 9999);
+    int irVal = constrain((int)util[1][0], -999, 9999);
+    int aVal  = constrain((int)amb[0], 0, 999);
+    snprintf(l1, sizeof(l1), "R:%4d IR:%4d", rVal, irVal);
+    snprintf(l2, sizeof(l2), "A:%3d %s", aVal, est);
+  } else {
+    char sO2[8];
+    char sHb[8];
+    float vO2 = constrain(corrHbO2, -99.9f, 999.9f);
+    float vHb = constrain(corrHb,   -99.9f, 999.9f);
+    dtostrf(vO2, 5, 1, sO2);
+    dtostrf(vHb, 5, 1, sHb);
+    snprintf(l1, sizeof(l1), "O:%s H:%s", sO2, sHb);
+    snprintf(l2, sizeof(l2), "CH%d %s", canalesActivos, est);
+  }
+#endif
+
+  imprimirLineaLCD(0, l1);
+  imprimirLineaLCD(1, l2);
+}
+#endif
+
+void medir() {
+  saturado = false;
+  float ambAcum[2] = {0.0f, 0.0f};
+
+  for (uint8_t l = 0; l < 2; l++) {
+    float oscuro[2];
+    apagarLeds();
+    delayMicroseconds(T_ESTABILIZA_US);
+    for (uint8_t c = 0; c < 2; c++) {
+      oscuro[c] = leerPromedio(PIN_CH[c]);
+      ambAcum[c] += oscuro[c];
+    }
+
+    digitalWrite(PIN_LED[l], HIGH);
+    delayMicroseconds(T_ESTABILIZA_US);
+    for (uint8_t c = 0; c < 2; c++) {
+      float lecturaOn = leerPromedio(PIN_CH[c]);
+      if (c < canalesActivos && lecturaOn >= ADC_SATURACION) {
+        saturado = true;
+      }
+      util[l][c] = lecturaOn - oscuro[c];
+    }
+    digitalWrite(PIN_LED[l], LOW);
+  }
+
+  amb[0] = ambAcum[0] * 0.5f;
+  amb[1] = ambAcum[1] * 0.5f;
+}
+
+void calcularCanal(uint8_t c, float &hbo2, float &hb) {
+  float b[2];
+  for (uint8_t l = 0; l < 2; l++) {
+#if MODO_UN_LED
+    if (l != LED_ACTIVO) {
+      od[l][c] = 0.0f;
+      b[l] = 0.0f;
+      continue;
+    }
+#endif
+    float i0Segura = (I0[l][c] > 0.5f) ? I0[l][c] : 0.5f;
+    float iSegura  = (util[l][c] > 0.5f) ? util[l][c] : 0.5f;
+    od[l][c] = log10f(i0Segura / iSegura);
+    b[l] = od[l][c] / (DIST_CM[c] * DPF[l]);
+  }
+
+  float a11 = E_HBO2[0];
+  float a12 = E_HB[0];
+  float a21 = E_HBO2[1];
+  float a22 = E_HB[1];
+  float det = a11 * a22 - a12 * a21;
+
+  hbo2 = ((b[0] * a22 - a12 * b[1]) / det) * 1e6f;
+  hb   = ((a11 * b[1] - b[0] * a21) / det) * 1e6f;
+
+  if (isnan(hbo2) || isinf(hbo2)) {
+    hbo2 = 0.0f;
+  }
+  if (isnan(hb) || isinf(hb)) {
+    hb = 0.0f;
+  }
+}
+
+Estado clasificar() {
+  if (saturado) {
+    return SATURADO;
+  }
+  if (!baseOK) {
+    return SIN_SENAL;
+  }
+
+#if MODO_UN_LED
+  for (uint8_t c = 0; c < canalesActivos; c++) {
+    if (util[LED_ACTIVO][c] < SENAL_MINIMA) {
+      return SIN_SENAL;
+    }
+  }
+  return NORMAL;
+#else
+  for (uint8_t c = 0; c < canalesActivos; c++) {
+    for (uint8_t l = 0; l < 2; l++) {
+      if (util[l][c] < SENAL_MINIMA) {
+        return SIN_SENAL;
+      }
+    }
+  }
+
+  float hbt = corrHbO2 + corrHb;
+  if (corrHbO2 < -UMBRAL_UM && corrHb > UMBRAL_UM) {
+    return ESTASIS_VENOSA;
+  }
+  if (corrHbO2 > UMBRAL_UM && hbt > UMBRAL_UM) {
+    return HIPERVASCULAR;
+  }
+  return NORMAL;
+#endif
+}
+
+bool calibrar() {
+  digitalWrite(PIN_IND_BLANCO, HIGH);
+  digitalWrite(PIN_IND_ROJO, LOW);
+
+#if USAR_LCD_I2C
+  imprimirLineaLCD(0, "CALIBRANDO I0...");
+  imprimirLineaLCD(1, "No mover sonda");
+#endif
+
+  float suma[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+  for (uint8_t n = 0; n < CICLOS_CALIB; n++) {
+    medir();
+    for (uint8_t l = 0; l < 2; l++) {
+      for (uint8_t c = 0; c < 2; c++) {
+        suma[l][c] += util[l][c];
+      }
+    }
+    delay(40);
+  }
+
+  bool ok = true;
+  for (uint8_t l = 0; l < 2; l++) {
+    for (uint8_t c = 0; c < 2; c++) {
+      I0[l][c] = suma[l][c] / (float)CICLOS_CALIB;
+#if MODO_UN_LED
+      if (c < canalesActivos && l == LED_ACTIVO && I0[l][c] < SENAL_MINIMA) {
+        ok = false;
+      }
+#else
+      if (c < canalesActivos && I0[l][c] < SENAL_MINIMA) {
+        ok = false;
+      }
+#endif
+    }
+  }
+
+  for (uint8_t c = 0; c < 2; c++) {
+    dHbO2[c] = 0.0f;
+    dHb[c]   = 0.0f;
+    od[0][c] = 0.0f;
+    od[1][c] = 0.0f;
+  }
+  corrHbO2 = 0.0f;
+  corrHb   = 0.0f;
+  tInicio  = millis();
+  digitalWrite(PIN_IND_BLANCO, LOW);
+
+  Serial.print(F("#INFO,CALIBRADO,"));
+  Serial.print(ok ? F("OK,") : F("SENAL_BAJA,"));
+  Serial.print(I0[0][0], 1); Serial.print(',');
+  Serial.print(I0[1][0], 1); Serial.print(',');
+  Serial.print(I0[0][1], 1); Serial.print(',');
+  Serial.println(I0[1][1], 1);
+
+  return ok;
+}
+
+void imprimirPaquete() {
+  Serial.print(F("DATA,"));
+  Serial.print(millis() - tInicio);   Serial.print(',');
+  Serial.print(amb[0], 1);            Serial.print(',');
+  Serial.print(amb[1], 1);            Serial.print(',');
+  Serial.print(util[0][0], 1);        Serial.print(',');
+  Serial.print(util[1][0], 1);        Serial.print(',');
+  Serial.print(util[0][1], 1);        Serial.print(',');
+  Serial.print(util[1][1], 1);        Serial.print(',');
+  Serial.print(od[0][0], 4);          Serial.print(',');
+  Serial.print(od[1][0], 4);          Serial.print(',');
+  Serial.print(od[0][1], 4);          Serial.print(',');
+  Serial.print(od[1][1], 4);          Serial.print(',');
+  Serial.print(corrHbO2, 2);          Serial.print(',');
+  Serial.print(corrHb, 2);            Serial.print(',');
+  Serial.print(corrHbO2 + corrHb, 2); Serial.print(',');
+  Serial.println(textoEstado(estadoActual));
+}
+
+void actualizarIndicadores() {
+  digitalWrite(PIN_IND_AZUL, !digitalRead(PIN_IND_AZUL));
+  digitalWrite(PIN_IND_ROJO, estadoActual != NORMAL ? HIGH : LOW);
+}
+
+void procesarSerial() {
+  while (Serial.available()) {
+    char cmd = Serial.read();
+    if (cmd == 'c' || cmd == 'C') {
+      baseOK = calibrar();
+    } else if (cmd == 'f' || cmd == 'F') {
+      modoHemo = false;
+      Serial.println(F("#INFO,MODO,FANTOMA"));
+    } else if (cmd == 'h' || cmd == 'H') {
+      modoHemo = true;
+      Serial.println(F("#INFO,MODO,HEMODINAMICO"));
+    } else if (cmd == '1') {
+      canalesActivos = 1;
+      Serial.println(F("#INFO,CANALES,1"));
+    } else if (cmd == '2') {
+      canalesActivos = 2;
+      Serial.println(F("#INFO,CANALES,2"));
+    } else if (cmd == 's' || cmd == 'S') {
+      Serial.print(F("#INFO,ESTADO,"));
+      Serial.print(textoEstado(estadoActual));
+      Serial.print(F(",CANALES,"));
+      Serial.println(canalesActivos);
+    }
+  }
+}
+
+void setup() {
+  pinMode(PIN_LED_660, OUTPUT);
+  pinMode(PIN_LED_850, OUTPUT);
+  pinMode(PIN_IND_ROJO, OUTPUT);
+  pinMode(PIN_IND_AZUL, OUTPUT);
+  pinMode(PIN_IND_BLANCO, OUTPUT);
+  apagarLeds();
+
+  Serial.begin(115200);
+
+#if USAR_LCD_I2C
+  Wire.begin();
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(3000, true);
+#endif
+
+  if (lcdInitAuto()) {
+    Serial.print(F("#INFO,LCD_OK,0x"));
+    Serial.println(lcdAddr, HEX);
+    imprimirLineaLCD(0, "PROTOTIPO NIRS");
+    imprimirLineaLCD(1, "Iniciando...");
+    delay(1200);
+  } else {
+    Serial.println(F("#INFO,LCD_NO_DETECTADA,REVISAR_SDA_SCL"));
+  }
+#endif
+
+  baseOK = calibrar();
+}
+
+void loop() {
+  procesarSerial();
+
+  static unsigned long tCiclo = 0;
+#if USAR_LCD_I2C
+  static unsigned long tLcd   = 0;
+#endif
+  unsigned long ahora = millis();
+
+  if (ahora - tCiclo >= PERIODO_MS) {
+    tCiclo = ahora;
+    medir();
+
+    for (uint8_t c = 0; c < 2; c++) {
+      float hbo2 = 0.0f;
+      float hb   = 0.0f;
+      calcularCanal(c, hbo2, hb);
+      dHbO2[c] += ALFA_FILTRO * (hbo2 - dHbO2[c]);
+      dHb[c]   += ALFA_FILTRO * (hb   - dHb[c]);
+    }
+
+    if (canalesActivos == 2) {
+      corrHbO2 = dHbO2[1] - dHbO2[0];
+      corrHb   = dHb[1]   - dHb[0];
+    } else {
+      corrHbO2 = dHbO2[0];
+      corrHb   = dHb[0];
+    }
+
+    estadoActual = clasificar();
+    actualizarIndicadores();
+    imprimirPaquete();
+  }
+
+#if USAR_LCD_I2C
+  if (lcdOK && (ahora - tLcd >= PERIODO_LCD_MS)) {
+    tLcd = ahora;
+    actualizarLCD();
+  }
+#endif
+}

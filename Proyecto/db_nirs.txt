@@ -1,0 +1,190 @@
+import csv
+import os
+import sqlite3
+from datetime import datetime
+
+
+class GestorDBNIRS:
+    def __init__(self, carpeta_datos="datos_nirs", nombre_db="nirs_experimentos.db"):
+        self.carpeta_datos = carpeta_datos
+        os.makedirs(self.carpeta_datos, exist_ok=True)
+        self.ruta_db = os.path.join(self.carpeta_datos, nombre_db)
+        self._inicializar_tablas()
+
+    def _conectar(self):
+        conn = sqlite3.connect(self.ruta_db)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _inicializar_tablas(self):
+        with self._conectar() as conn:
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS sesiones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_hora TEXT NOT NULL,
+                    muestra TEXT NOT NULL,
+                    tipo TEXT NOT NULL,
+                    concentracion REAL DEFAULT 0.0,
+                    repeticion INTEGER DEFAULT 1,
+                    canales INTEGER DEFAULT 1,
+                    vista TEXT DEFAULT 'FANTOMA',
+                    archivo_csv TEXT
+                )
+                '''
+            )
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS mediciones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sesion_id INTEGER NOT NULL,
+                    t_ms INTEGER NOT NULL,
+                    amb0 REAL,
+                    amb1 REAL,
+                    n660_0 REAL,
+                    n850_0 REAL,
+                    n660_1 REAL,
+                    n850_1 REAL,
+                    od660_0 REAL,
+                    od850_0 REAL,
+                    od660_1 REAL,
+                    od850_1 REAL,
+                    hbo2 REAL,
+                    hb REAL,
+                    hbt REAL,
+                    estado TEXT,
+                    FOREIGN KEY (sesion_id) REFERENCES sesiones(id)
+                )
+                '''
+            )
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS eventos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sesion_id INTEGER NOT NULL,
+                    t_ms INTEGER NOT NULL,
+                    descripcion TEXT NOT NULL,
+                    FOREIGN KEY (sesion_id) REFERENCES sesiones(id)
+                )
+                '''
+            )
+            conn.commit()
+
+    def crear_sesion(self, muestra, tipo, concentracion, repeticion, canales, vista):
+        ahora = datetime.now()
+        fecha_iso = ahora.strftime("%Y-%m-%d %H:%M:%S")
+        marca = ahora.strftime("%Y%m%d_%H%M%S")
+        muestra_limpia = "".join(
+            c if c.isalnum() or c in ("-", "_") else "_" for c in muestra.strip()
+        ) or "muestra"
+        nombre_csv = f"nirs_{marca}_{muestra_limpia}_c{concentracion}_r{repeticion}.csv"
+        ruta_csv = os.path.join(self.carpeta_datos, nombre_csv)
+
+        with self._conectar() as conn:
+            cur = conn.execute(
+                '''
+                INSERT INTO sesiones (
+                    fecha_hora, muestra, tipo, concentracion,
+                    repeticion, canales, vista, archivo_csv
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''',
+                (fecha_iso, muestra, tipo, float(concentracion), int(repeticion), int(canales), vista, ruta_csv),
+            )
+            conn.commit()
+            return cur.lastrowid, ruta_csv
+
+    def registrar_medicion(self, sesion_id, paquete):
+        with self._conectar() as conn:
+            conn.execute(
+                '''
+                INSERT INTO mediciones (
+                    sesion_id, t_ms, amb0, amb1,
+                    n660_0, n850_0, n660_1, n850_1,
+                    od660_0, od850_0, od660_1, od850_1,
+                    hbo2, hb, hbt, estado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''',
+                (
+                    sesion_id,
+                    paquete["t_ms"],
+                    paquete["amb0"],
+                    paquete["amb1"],
+                    paquete["n660_0"],
+                    paquete["n850_0"],
+                    paquete["n660_1"],
+                    paquete["n850_1"],
+                    paquete["od660_0"],
+                    paquete["od850_0"],
+                    paquete["od660_1"],
+                    paquete["od850_1"],
+                    paquete["hbo2"],
+                    paquete["hb"],
+                    paquete["hbt"],
+                    paquete["estado"],
+                ),
+            )
+            conn.commit()
+
+    def registrar_evento(self, sesion_id, t_ms, descripcion):
+        with self._conectar() as conn:
+            conn.execute(
+                "INSERT INTO eventos (sesion_id, t_ms, descripcion) VALUES (?, ?, ?)",
+                (sesion_id, int(t_ms), descripcion),
+            )
+            conn.commit()
+
+    def listar_sesiones(self):
+        with self._conectar() as conn:
+            filas = conn.execute(
+                '''
+                SELECT s.*, COUNT(m.id) AS total_muestras
+                FROM sesiones s
+                LEFT JOIN mediciones m ON m.sesion_id = s.id
+                GROUP BY s.id
+                ORDER BY s.id DESC
+                '''
+            ).fetchall()
+            return [dict(f) for f in filas]
+
+    def obtener_sesion(self, sesion_id):
+        with self._conectar() as conn:
+            fila = conn.execute("SELECT * FROM sesiones WHERE id = ?", (sesion_id,)).fetchone()
+            return dict(fila) if fila else None
+
+    def obtener_mediciones(self, sesion_id):
+        with self._conectar() as conn:
+            filas = conn.execute(
+                "SELECT * FROM mediciones WHERE sesion_id = ? ORDER BY t_ms ASC",
+                (sesion_id,),
+            ).fetchall()
+            return [dict(f) for f in filas]
+
+    def obtener_eventos(self, sesion_id):
+        with self._conectar() as conn:
+            filas = conn.execute(
+                "SELECT * FROM eventos WHERE sesion_id = ? ORDER BY t_ms ASC",
+                (sesion_id,),
+            ).fetchall()
+            return [dict(f) for f in filas]
+
+    def exportar_sesion_csv(self, sesion_id, ruta_salida=None):
+        sesion = self.obtener_sesion(sesion_id)
+        if not sesion:
+            return None
+        mediciones = self.obtener_mediciones(sesion_id)
+        if ruta_salida is None:
+            ruta_salida = sesion.get("archivo_csv") or os.path.join(
+                self.carpeta_datos, f"sesion_{sesion_id}.csv"
+            )
+        campos = [
+            "t_ms", "amb0", "amb1",
+            "n660_0", "n850_0", "n660_1", "n850_1",
+            "od660_0", "od850_0", "od660_1", "od850_1",
+            "hbo2", "hb", "hbt", "estado",
+        ]
+        with open(ruta_salida, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=campos)
+            writer.writeheader()
+            for fila in mediciones:
+                writer.writerow({k: fila[k] for k in campos})
+        return ruta_salida

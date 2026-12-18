@@ -1,0 +1,200 @@
+import argparse
+import csv
+import math
+import os
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+from db_nirs import GestorDBNIRS
+
+
+def estadisticas_arreglo(valores):
+    arr = np.asarray(valores, dtype=float)
+    if arr.size == 0:
+        return {"media": 0.0, "std": 0.0, "min": 0.0, "max": 0.0, "snr": 0.0}
+    media = float(np.mean(arr))
+    std = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    snr = abs(media) / std if std > 1e-9 else 0.0
+    return {
+        "media": media,
+        "std": std,
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+        "snr": snr,
+    }
+
+
+def regresion_beer_lambert(concentraciones, densidades_opticas):
+    x = np.asarray(concentraciones, dtype=float)
+    y = np.asarray(densidades_opticas, dtype=float)
+    if x.size < 2 or np.allclose(x, x[0]):
+        return None
+    pendiente, intercepto = np.polyfit(x, y, 1)
+    y_pred = pendiente * x + intercepto
+    ss_res = float(np.sum((y - y_pred) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+    rmse = math.sqrt(ss_res / x.size)
+    return {
+        "pendiente": float(pendiente),
+        "intercepto": float(intercepto),
+        "r2": float(r2),
+        "rmse": float(rmse),
+        "x": x,
+        "y": y,
+        "y_pred": y_pred,
+    }
+
+
+def analizar_sesion(db, sesion_id, carpeta_salida="reportes_nirs"):
+    os.makedirs(carpeta_salida, exist_ok=True)
+    sesion = db.obtener_sesion(sesion_id)
+    meds = db.obtener_mediciones(sesion_id)
+    if not sesion or not meds:
+        return None
+
+    t_s = np.array([m["t_ms"] / 1000.0 for m in meds], dtype=float)
+    amb0 = np.array([m["amb0"] for m in meds], dtype=float)
+    n660 = np.array([m["n660_0"] for m in meds], dtype=float)
+    n850 = np.array([m["n850_0"] for m in meds], dtype=float)
+    od660 = np.array([m["od660_0"] for m in meds], dtype=float)
+    od850 = np.array([m["od850_0"] for m in meds], dtype=float)
+    t660 = np.power(10.0, -od660)
+    t850 = np.power(10.0, -od850)
+    sat_pct = 100.0 * sum(1 for m in meds if m["estado"] == "SATURADO") / len(meds)
+
+    resumen = {
+        "sesion_id": sesion_id,
+        "muestra": sesion["muestra"],
+        "tipo": sesion["tipo"],
+        "concentracion": sesion["concentracion"],
+        "repeticion": sesion["repeticion"],
+        "n_datos": len(meds),
+        "amb0_media": estadisticas_arreglo(amb0)["media"],
+        "amb0_std": estadisticas_arreglo(amb0)["std"],
+        "n660_media": estadisticas_arreglo(n660)["media"],
+        "n660_std": estadisticas_arreglo(n660)["std"],
+        "n660_snr": estadisticas_arreglo(n660)["snr"],
+        "n850_media": estadisticas_arreglo(n850)["media"],
+        "n850_std": estadisticas_arreglo(n850)["std"],
+        "n850_snr": estadisticas_arreglo(n850)["snr"],
+        "t660_media": estadisticas_arreglo(t660)["media"],
+        "t850_media": estadisticas_arreglo(t850)["media"],
+        "od660_media": estadisticas_arreglo(od660)["media"],
+        "od660_std": estadisticas_arreglo(od660)["std"],
+        "od850_media": estadisticas_arreglo(od850)["media"],
+        "od850_std": estadisticas_arreglo(od850)["std"],
+        "pct_saturado": sat_pct,
+    }
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
+    ax1.plot(t_s, n660, color="#d32f2f", label="660 nm (ADC neto)")
+    ax1.plot(t_s, n850, color="#f57c00", label="850 nm (ADC neto)")
+    ax1.plot(t_s, amb0, color="#455a64", linestyle="--", alpha=0.7, label="Luz ambiental A0")
+    ax1.set_ylabel("Cuentas ADC")
+    ax1.set_title(f"Sesion #{sesion_id} - {sesion['muestra']} (c={sesion['concentracion']})")
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend()
+
+    ax2.plot(t_s, od660, color="#d32f2f", label="dOD 660 nm")
+    ax2.plot(t_s, od850, color="#f57c00", label="dOD 850 nm")
+    ax2.set_xlabel("Tiempo (s)")
+    ax2.set_ylabel("dOD (u.a.)")
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend()
+
+    eventos = db.obtener_eventos(sesion_id)
+    for ev in eventos:
+        te = ev["t_ms"] / 1000.0
+        ax1.axvline(te, color="#1976d2", linestyle=":", alpha=0.8)
+        ax2.axvline(te, color="#1976d2", linestyle=":", alpha=0.8)
+
+    plt.tight_layout()
+    ruta_png = os.path.join(carpeta_salida, f"sesion_{sesion_id}_series.png")
+    fig.savefig(ruta_png, dpi=150)
+    plt.close(fig)
+    return resumen
+
+
+def generar_curva_calibracion(resumenes, canal="od660_media", carpeta_salida="reportes_nirs"):
+    os.makedirs(carpeta_salida, exist_ok=True)
+    concs = [r["concentracion"] for r in resumenes]
+    ods = [r[canal] for r in resumenes]
+    stds = [r["od660_std"] if "660" in canal else r["od850_std"] for r in resumenes]
+
+    ajuste = regresion_beer_lambert(concs, ods)
+    if not ajuste:
+        return None
+
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    ax.errorbar(ajuste["x"], ajuste["y"], yerr=stds, fmt="o", color="#b71c1c", capsize=4, label="Datos experimentales")
+    orden = np.argsort(ajuste["x"])
+    ax.plot(
+        ajuste["x"][orden],
+        ajuste["y_pred"][orden],
+        color="#1565c0",
+        linewidth=1.8,
+        label=f"Ajuste lineal: OD = {ajuste['pendiente']:.4f} c + {ajuste['intercepto']:.4f} (R2={ajuste['r2']:.4f})",
+    )
+    ax.set_xlabel("Concentracion (gotas / u.a.)")
+    ax.set_ylabel("Densidad Optica dOD (u.a.)")
+    ax.set_title(f"Curva de Calibracion Beer-Lambert ({canal})")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend()
+    plt.tight_layout()
+
+    ruta_png = os.path.join(carpeta_salida, f"calibracion_{canal}.png")
+    fig.savefig(ruta_png, dpi=150)
+    plt.close(fig)
+    return ajuste
+
+
+def exportar_resumen_csv(resumenes, ruta_csv="reportes_nirs/resumen_estadistico.csv"):
+    if not resumenes:
+        return
+    os.makedirs(os.path.dirname(ruta_csv), exist_ok=True)
+    with open(ruta_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(resumenes[0].keys()))
+        writer.writeheader()
+        writer.writerows(resumenes)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", default="datos_nirs/nirs_experimentos.db")
+    parser.add_argument("--salida", default="reportes_nirs")
+    parser.add_argument("--canal", default="od660_media", choices=["od660_media", "od850_media"])
+    args = parser.parse_args()
+
+    carpeta = os.path.dirname(args.db) or "datos_nirs"
+    nombre = os.path.basename(args.db)
+    db = GestorDBNIRS(carpeta_datos=carpeta, nombre_db=nombre)
+    sesiones = db.listar_sesiones()
+    if not sesiones:
+        print("No hay sesiones registradas en la base de datos.")
+        return
+
+    resumenes = []
+    for s in reversed(sesiones):
+        res = analizar_sesion(db, s["id"], carpeta_salida=args.salida)
+        if res:
+            resumenes.append(res)
+            print(
+                f"Sesion #{res['sesion_id']} | {res['muestra']} | c={res['concentracion']} | "
+                f"Amb={res['amb0_media']:.1f} | I660={res['n660_media']:.1f} | "
+                f"OD660={res['od660_media']:.4f} +/- {res['od660_std']:.4f}"
+            )
+
+    exportar_resumen_csv(resumenes, os.path.join(args.salida, "resumen_estadistico.csv"))
+    ajuste = generar_curva_calibracion(resumenes, canal=args.canal, carpeta_salida=args.salida)
+    if ajuste:
+        print(
+            f"Ajuste Beer-Lambert ({args.canal}): m={ajuste['pendiente']:.5f}, "
+            f"b={ajuste['intercepto']:.5f}, R2={ajuste['r2']:.4f}, RMSE={ajuste['rmse']:.4f}"
+        )
+
+
+if __name__ == "__main__":
+    main()
